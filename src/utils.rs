@@ -37,8 +37,8 @@ impl PathNode {
 #[derive(Debug)]
 pub struct PathTree {
     nodes: Vec<Rc<RefCell<PathNode>>>,
-    added: HashSet<PathBuf>,
-    resolved: HashMap<PathBuf, PathBuf>,
+    added: HashSet<(PathBuf, bool)>,
+    resolved: HashMap<(PathBuf, bool), PathBuf>,
 }
 
 impl PathTree {
@@ -52,14 +52,14 @@ impl PathTree {
     }
 
     pub fn add_path<P: AsRef<Path>>(&mut self, path: P, is_directory: bool) {
-        let path_buffer = PathBuf::from(path.as_ref());
+        let key = (path.as_ref().to_path_buf(), is_directory);
         let components = path.as_ref().components().collect::<Vec<_>>();
         
-        if components.is_empty() || self.added.contains(&path_buffer) {
+        if components.is_empty() || self.added.contains(&key) {
             return;
         }
 
-        self.added.insert(path_buffer);
+        self.added.insert(key);
 
         let mut current_node: Option<Rc<RefCell<PathNode>>> = None;
 
@@ -187,78 +187,65 @@ impl PathTree {
             Some(_) => panic!("Malformed path: {}", path.as_ref().display()),
         };
 
-        let parent_node = current_node.clone();
+        // A path with no parent directory is a root node of the tree
+        let mut parent_node = current_node.as_ref().map(|node| node.borrow_mut());
 
-        if let Some(node) = current_node.as_mut() {
-            let PathNodeData::Directory { children, .. } = &mut node.borrow_mut().data else {
-                unreachable!()
+        let siblings = match parent_node.as_mut().map(|node| &mut node.data) {
+            Some(PathNodeData::Directory { children, .. }) => children,
+            Some(PathNodeData::File { .. }) => unreachable!(),
+            None => &mut self.nodes,
+        };
+
+        let lowercase_name = name.to_string_lossy().to_lowercase();
+
+        let mut next_node = siblings.iter().find(|n| {
+            let node = n.borrow();
+
+            let name = if is_directory {
+                let PathNodeData::Directory { name, .. } = &node.data else {
+                    // println!("Expected directory, found {:?}", node.data);
+                    return false;
+                };
+                name
+            } else {
+                let PathNodeData::File { name } = &node.data else {
+                    // let PathNodeData::Directory { name, .. } = &node.data else {
+                    //     unreachable!()
+                    // };
+                    // println!("Expected file, found directory {}", name);
+                    return false;
+                };
+                name
             };
 
-            let lowercase_name = name.to_string_lossy().to_lowercase();
+            name.to_lowercase() == lowercase_name
+        }).cloned();
 
-            let mut next_node = children.iter().find(|n| {
-                let node = n.borrow();
+        // If we found an existing node beside it, see if ours has more uppercase characters and use that instead
+        if let Some(next_node) = next_node.as_mut() {
+            let mut next_node = next_node.borrow_mut();
 
-                let name = if is_directory {
-                    let PathNodeData::Directory { name, .. } = &node.data else {
-                        // println!("Expected directory, found {:?}", node.data);
-                        return false;
-                    };
-                    name
-                } else {
-                    let PathNodeData::File { name } = &node.data else {
-                        // let PathNodeData::Directory { name, .. } = &node.data else {
-                        //     unreachable!()
-                        // };
-                        // println!("Expected file, found directory {}", name);
-                        return false;
-                    };
-                    name
-                };
+            let next_name = match &mut next_node.data {
+                PathNodeData::Directory { name, .. } if is_directory => name,
+                PathNodeData::File { name } if !is_directory => name,
+                _ => unreachable!(),
+            };
 
-                name.to_lowercase() == lowercase_name
-            }).cloned();
+            // println!("found final directory: {}", next_name);
+            
+            let upper1 = name.to_string_lossy().chars().filter(|c| c.is_uppercase()).collect::<Vec<_>>().len();
+            let upper2 = next_name.chars().filter(|c| c.is_uppercase()).collect::<Vec<_>>().len();
 
-            // If we found an existing node under the current directory, see if ours has more uppercase characters and use that instead
-            if let Some(next_node) = next_node.as_mut() {
-                let mut next_node = next_node.borrow_mut();
-
-                let next_name = match &mut next_node.data {
-                    PathNodeData::Directory { name, .. } if is_directory => name,
-                    PathNodeData::File { name } if !is_directory => name,
-                    _ => unreachable!(),
-                };
-
-                // println!("found final directory: {}", next_name);
-                
-                let upper1 = name.to_string_lossy().chars().filter(|c| c.is_uppercase()).collect::<Vec<_>>().len();
-                let upper2 = next_name.chars().filter(|c| c.is_uppercase()).collect::<Vec<_>>().len();
-
-                if upper1 > upper2 {
-                    // println!("upgrading to: {}", name.to_string_lossy());
-                    *next_name = name.to_string_lossy().to_string();
-                }
+            if upper1 > upper2 {
+                // println!("upgrading to: {}", name.to_string_lossy());
+                *next_name = name.to_string_lossy().to_string();
             }
-            // If we didn't find an existing node under the current directory, add a new node
-            else {
-                // println!("BLOOP: {}", name.to_string_lossy());
-                children.push(Rc::new(RefCell::new(PathNode {
-                    parent: parent_node,
-                    data: if is_directory {
-                        PathNodeData::Directory {
-                            name: name.to_string_lossy().to_string(),
-                            children: vec![],
-                        }
-                    } else {
-                        PathNodeData::File {
-                            name: name.to_string_lossy().to_string(),
-                        }
-                    },
-                })));
-            }
-        } else {
-            self.nodes.push(Rc::new(RefCell::new(PathNode {
-                parent: None,
+        }
+        // If we didn't find an existing node beside it, add a new node
+        else {
+            // println!("BLOOP: {}", name.to_string_lossy());
+            siblings.push(Rc::new(RefCell::new(PathNode {
+                parent: current_node.clone(),
                 data: if is_directory {
                     PathNodeData::Directory {
                         name: name.to_string_lossy().to_string(),
@@ -274,14 +261,14 @@ impl PathTree {
     }
 
     pub fn resolve_path<P: AsRef<Path>>(&mut self, path: P, is_directory: bool) -> Option<PathBuf> {
-        let path_buffer = PathBuf::from(path.as_ref());
+        let key = (path.as_ref().to_path_buf(), is_directory);
         let components = path.as_ref().components().collect::<Vec<_>>();
 
         if components.is_empty() {
-            return Some(path_buffer);
+            return Some(key.0);
         }
 
-        if let Some(result) = self.resolved.get(&path_buffer) {
+        if let Some(result) = self.resolved.get(&key) {
             return Some(result.clone());
         }
 
@@ -365,17 +352,18 @@ impl PathTree {
             Some(_) => panic!("Malformed path: {}", path.as_ref().display()),
         };
 
-        let Some(node) = current_node.as_mut() else {
-            return None;
-        };
-
-        let PathNodeData::Directory { children, .. } = &mut node.borrow_mut().data else {
-            unreachable!()
-        };
-
         let lowercase_name = name.to_string_lossy().to_lowercase();
 
-        let next_node = children.iter().find(|n| {
+        // A path with no parent directory is a root node of the tree
+        let parent_node = current_node.as_ref().map(|node| node.borrow());
+
+        let siblings = match parent_node.as_ref().map(|node| &node.data) {
+            Some(PathNodeData::Directory { children, .. }) => children,
+            Some(PathNodeData::File { .. }) => unreachable!(),
+            None => &self.nodes,
+        };
+
+        let next_node = siblings.iter().find(|n| {
             let node = n.borrow();
 
             let name = if is_directory {
@@ -400,7 +388,7 @@ impl PathTree {
 
         result.push(node.borrow().name());
 
-        self.resolved.insert(path_buffer, result.clone());
+        self.resolved.insert(key, result.clone());
         
         Some(result)
     }
